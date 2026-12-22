@@ -1,0 +1,1163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#bd96be">
+<title>For you</title>
+<meta name="claude:search" content="A red paper envelope lying on a lilac paper background, with polaroid photos scattered around it. Drag the envelope and polaroids around, tap the envelope to open it and fan out the letter and photos on coloured paper inside, tap any photo or letter to pick it up, and turn a polaroid over to see its back. Like a keepsake box or scrapbook of open-when letters.">
+<link rel="preload" href="assets/soundofletter-bold.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face { font-family: "Sound of Letter"; src: url(assets/soundofletter-bold.woff2) format("woff2"); font-weight: 700; font-display: block; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  position: fixed; inset: 0;
+  background: #bd96be url(assets/background.jpg) center / cover no-repeat;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none;
+}
+canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+#stage { position: fixed; inset: 0; opacity: 0; transition: opacity .4s; }
+#stage.ready { opacity: 1; }
+#lock { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; transition: opacity .5s; }
+#lock.gone { opacity: 0; pointer-events: none; }
+#pad { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 26px 24px 22px; width: min(300px, 80vw); box-sizing: border-box;
+  background: #f6ecdf url(assets/paper.jpg) center / cover; border-radius: 4px; box-shadow: 0 14px 30px rgba(60, 20, 60, .28), 0 2px 5px rgba(60, 20, 60, .2); }
+#lock #pad { transform: rotate(-2deg); }
+#pad .seal { width: 50px; height: 50px; border-radius: 50%; background: radial-gradient(circle at 40% 35%, #c63a52, #8a1c2b 60%, #5e0a1d);
+  box-shadow: 0 3px 6px rgba(60, 0, 20, .35); display: flex; align-items: center; justify-content: center; }
+#pad .slots { display: flex; gap: 12px; }
+#pad .slots span { width: 40px; height: 50px; border-bottom: 2px dashed rgba(145, 72, 0, .5); font: 700 40px/52px "Sound of Letter", cursive; color: #914800; text-align: center; }
+#pad .keys { display: grid; grid-template-columns: repeat(3, 62px); gap: 10px; }
+#pad button { height: 54px; border: 0; border-radius: 27px; background: rgba(145, 72, 0, .1); color: #914800; font: 700 30px/54px "Sound of Letter", cursive; padding: 0;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+#pad button:active { background: rgba(145, 72, 0, .25); }
+#pad button.blank { visibility: hidden; }
+#pad.wrong { animation: shake .4s; }
+#pad.busy { opacity: .7; pointer-events: none; }
+@keyframes shake { 20%, 60% { translate: -9px 0; } 40%, 80% { translate: 9px 0; } }
+@media (max-height: 760px) { #pad .keys { grid-template-columns: repeat(3, 56px); gap: 8px; } #pad button { height: 46px; line-height: 46px; } #pad .slots span { height: 44px; line-height: 46px; } }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="lock"></div>
+<script src="vault.js"></script>
+<template id="padTpl">
+  <div id="pad">
+    <div class="seal"><svg width="24" height="24" viewBox="0 0 24 24"><path fill="#f3c6cf" d="M12 21s-7.5-4.6-9.5-9.2C1 8.4 3.2 5 6.6 5c2 0 3.3 1.1 4.4 2.6C12.1 6.1 13.4 5 15.4 5 18.8 5 21 8.4 19.5 11.8 17.5 16.4 12 21 12 21z"/></svg></div>
+    <div class="slots"><span></span><span></span><span></span><span></span></div>
+    <div class="keys">
+      <button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button>
+      <button>7</button><button>8</button><button>9</button><button class="blank"></button><button>0</button><button data-back>&#x2190;</button>
+    </div>
+  </div>
+</template>
+<script type="module">
+import * as THREE from "./vendor/three.module.min.js";
+{
+// =============================================================== sizes (world units; the table is z = 0)
+const W = 1.6, H = 1.05;                  // envelope
+const NOTCH = H / 2 - 0.58 * H;           // bottom of the V opening in the pocket
+const FLAP_H = 0.62 * H;
+const PW = 0.8, PH = PW * 875 / 749;      // polaroid, same shape as the Figma frame
+const LW = 1.3, LH = LW * 3375 / 2625, HALF = LH / 2;   // letter sheet, folded in half
+const FOLDED = Math.PI - 0.0009;
+const LIFT_Z = 1.4;                       // height things are held up at when you look at them
+const Z = { back: 0.001, pocket: 0.011, flapClosed: 0.014, flapOpen: 0.0018 };
+const rad = THREE.MathUtils.degToRad;
+
+let letterData = { body: "" };
+
+// =============================================================== the lock: the words and photos are kept in vault.bin, encrypted;
+// they only open in the browser with the right passcode (vault.js is made by lock.py, which is not on the site)
+const unlocked = {};   // path -> object URL of a photo from the vault
+let lockedSecret = null;                  // the secret letter, still locked with the lighter's code
+async function aesOpen(buf, code, iterations) {
+  const salt = buf.slice(0, 16), iv = buf.slice(16, 28), body = buf.slice(28);
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(code), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, body));
+}
+const b64bytes = (b64) => { const bin = atob(b64), out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; };
+// the rest of the key is in her link, after the "#" (browsers never send that part to the server)
+const linkKey = decodeURIComponent(location.hash.slice(1)).trim();
+async function openVault(code) {
+  const buf = b64bytes(window.VAULT);
+  const data = JSON.parse(new TextDecoder().decode(await aesOpen(buf.slice(5), code + "|" + linkKey, 600000)));
+  for (const [path, b64] of Object.entries(data.files)) unlocked[path] = URL.createObjectURL(new Blob([b64bytes(b64)], { type: "image/jpeg" }));
+  new Function(data.script)();          // sets window.LETTERS, POLAROIDS, ENVELOPE_PHOTOS
+  letterData = (window.LETTERS && LETTERS[0]) || { body: "" };
+  lockedSecret = data.secret ? b64bytes(data.secret) : null;
+}
+const openSecret = async (code) => new TextDecoder().decode(await aesOpen(lockedSecret, code + "|" + linkKey, 20000));
+
+// a 4-digit keypad; check(code) resolves true when the code is right
+function keypad(host, check) {
+  host.appendChild(document.getElementById("padTpl").content.cloneNode(true));
+  const pad = host.querySelector("#pad"), slots = [...pad.querySelectorAll(".slots span")];
+  const api = { code: "", onChange: null, reset() { api.code = ""; show(); } };
+  const show = () => { slots.forEach((s, i) => { s.textContent = api.code[i] || ""; }); api.onChange && api.onChange(api.code); };
+  pad.querySelectorAll("button").forEach((b) => b.addEventListener("click", async () => {
+    if (b.hasAttribute("data-back")) api.code = api.code.slice(0, -1);
+    else if (b.textContent && api.code.length < 4) api.code += b.textContent;
+    show();
+    if (api.code.length === 4) {
+      pad.classList.add("busy");
+      const ok = await check(api.code).catch(() => false);
+      pad.classList.remove("busy");
+      if (!ok) { pad.classList.remove("wrong"); void pad.offsetWidth; pad.classList.add("wrong"); setTimeout(() => api.reset(), 350); }
+    }
+  }));
+  return api;
+}
+function unlock() {
+  const lock = document.getElementById("lock");
+  return new Promise((done) => {
+    keypad(lock, async (code) => {
+      await openVault(code);
+      lock.classList.add("gone"); setTimeout(() => lock.remove(), 600);
+      done(); return true;
+    });
+  });
+}
+
+// =============================================================== renderer, scene, camera, light
+const stage = document.getElementById("stage");
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, 1, 0.3, 40);
+const FOV_T = Math.tan(rad(camera.fov / 2));
+
+scene.add(new THREE.HemisphereLight(0xfff7f2, 0xd8b8d6, 2.1));
+const sun = new THREE.DirectionalLight(0xfff3e6, 1.6);
+sun.position.set(-2.2, 3.2, 9);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4, near: 1, far: 20 });
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+// shadow catcher lying on the background image: only things held up cast a visible shadow here
+const catcher = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.ShadowMaterial({ opacity: 0.2, depthWrite: false }));
+catcher.receiveShadow = true;
+scene.add(catcher);
+
+// dims the table while something is held up
+const scrim = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshBasicMaterial({ color: 0x2c0b24, transparent: true, opacity: 0, depthWrite: false }));
+scrim.position.z = LIFT_Z - 0.25;
+scene.add(scrim);
+
+// =============================================================== textures
+const loadImg = (src) => new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = unlocked[src] || src; });
+const tex = (cv) => { const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
+const cnv = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return [c, c.getContext("2d")]; };
+const poly = (g, pts) => { g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); };
+
+function velvet(img, shade, paint) {
+  const [c, g] = cnv(1100, 748);
+  g.drawImage(img, 0, 0, c.width, c.height);
+  if (shade) { g.fillStyle = shade; g.fillRect(0, 0, c.width, c.height); }
+  if (paint) paint(g, c.width, c.height, img);
+  return c;
+}
+function pocketPaint(g, w, h, img) {
+  const ny = h * (0.5 - NOTCH / H);
+  const region = (pts, fill) => {
+    g.save();
+    g.shadowColor = "rgba(25,0,8,.55)"; g.shadowBlur = 10; g.shadowOffsetY = -3;
+    poly(g, pts); g.fillStyle = "#5a0d1c"; g.fill();
+    g.shadowColor = "transparent";
+    poly(g, pts); g.clip();
+    g.drawImage(img, 0, 0, w, h);
+    g.fillStyle = fill; g.fillRect(0, 0, w, h);
+    g.restore();
+  };
+  region([[0, 0], [w * 0.51, ny], [0, h]], "rgba(255,235,240,.05)");
+  region([[w, 0], [w * 0.49, ny], [w, h]], "rgba(20,0,6,.12)");
+  region([[0, h], [w / 2, h * 0.45], [w, h]], "rgba(255,235,240,.03)");
+}
+function flapPaint(g, w, h) {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, "rgba(255,240,245,.06)"); gr.addColorStop(1, "rgba(20,0,6,.12)");
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+}
+
+// paper scan tinted to a colour, so every card keeps real paper grain
+function tintedPaper(paper, color, w = 768, h = 768) {
+  const [c, g] = cnv(w, h);
+  g.drawImage(paper, 0, 0, w, h);
+  g.globalCompositeOperation = "multiply";
+  g.fillStyle = color; g.fillRect(0, 0, w, h);
+  g.globalCompositeOperation = "source-over";
+  return c;
+}
+
+// placeholder photos: soft painted scenes, to be swapped for real pictures later
+const SCENES = [
+  { sky: ["#f7c59f", "#e9858c"], sun: "#fff1c9", hills: ["#b46a7f", "#7d4562"] },
+  { sky: ["#bfe3f2", "#7fb7d8"], sun: "#ffffff", hills: ["#3f86ad", "#efdcb4"] },
+  { sky: ["#2a2f62", "#6a4c8c"], sun: "#f3ead2", hills: ["#3b2c57", "#20183a"] },
+  { sky: ["#e7f0d8", "#bcd6a8"], sun: "#fff8de", hills: ["#7fa36a", "#557d4b"] },
+  { sky: ["#ffd9c2", "#f5a9a0"], sun: "#fff4e0", hills: ["#d98b8e", "#a85b72"] },
+  { sky: ["#d6d9f3", "#a7a9de"], sun: "#ffffff", hills: ["#8b87c4", "#5e5b9a"] },
+];
+function photo(n, w = 640, h = 560) {
+  const s = SCENES[n % SCENES.length], [c, g] = cnv(w, h);
+  const sky = g.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, s.sky[0]); sky.addColorStop(1, s.sky[1]);
+  g.fillStyle = sky; g.fillRect(0, 0, w, h);
+  const sx = w * (0.25 + (n * 0.23) % 0.5), sy = h * 0.38, sr = h * 0.12;
+  const glow = g.createRadialGradient(sx, sy, sr * 0.6, sx, sy, sr * 3);
+  glow.addColorStop(0, s.sun + "cc"); glow.addColorStop(1, s.sun + "00");
+  g.fillStyle = glow; g.fillRect(0, 0, w, h);
+  g.fillStyle = s.sun; g.beginPath(); g.arc(sx, sy, sr, 0, Math.PI * 2); g.fill();
+  s.hills.forEach((col, k) => {
+    g.fillStyle = col; g.beginPath(); g.moveTo(0, h);
+    for (let x = 0; x <= w; x += 8) g.lineTo(x, h * (0.62 + k * 0.12) + Math.sin(x / w * (3 + k * 2) + n) * h * 0.06);
+    g.lineTo(w, h); g.closePath(); g.fill();
+  });
+  // film grain + soft vignette
+  const id = g.getImageData(0, 0, w, h), d = id.data;
+  for (let i = 0; i < d.length; i += 4) { const r = (Math.random() - 0.5) * 18; d[i] += r; d[i + 1] += r; d[i + 2] += r; }
+  g.putImageData(id, 0, 0);
+  const v = g.createRadialGradient(w / 2, h / 2, h * 0.3, w / 2, h / 2, h * 0.85);
+  v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(40,10,20,.28)");
+  g.fillStyle = v; g.fillRect(0, 0, w, h);
+  return c;
+}
+
+// back of a polaroid: plain photo paper in the frame's outline, with an optional handwritten note
+function polaroidBack(frame, paper, note) {
+  const [c, g] = cnv(749, 875);
+  g.drawImage(paper, 0, 0, 749, 875);
+  g.globalCompositeOperation = "multiply"; g.fillStyle = "#ece5da"; g.fillRect(0, 0, 749, 875);
+  if (frame) {                                 // same outline as the front, mirrored because it is the back
+    g.globalCompositeOperation = "destination-in";
+    g.save(); g.translate(749, 0); g.scale(-1, 1); g.drawImage(frame, 0, 0, 749, 875); g.restore();
+  }
+  g.globalCompositeOperation = "source-over";
+  if (note && /^[0-9_ ]+$/.test(note)) {
+    // a clue: one digit of the lighter's code, in its place, scribbled small in a corner and half worn away
+    const [tc, tg] = cnv(260, 90);
+    tg.fillStyle = "#7a4a2a"; tg.textAlign = "center"; tg.textBaseline = "middle";
+    tg.font = `700 52px "Sound of Letter", cursive`;
+    tg.fillText(note.split(" ").join(" "), 130, 48);
+    tg.globalCompositeOperation = "destination-out";            // wear: specks and scuffs rubbed off
+    for (let i = 0; i < 700; i++) { tg.fillStyle = `rgba(0,0,0,${0.3 + Math.random() * 0.7})`; tg.fillRect(Math.random() * 260, Math.random() * 90, 1 + Math.random() * 3, 1 + Math.random() * 2); }
+    for (let i = 0; i < 6; i++) { tg.strokeStyle = "rgba(0,0,0,.5)"; tg.lineWidth = 2 + Math.random() * 3; tg.beginPath(); const y = Math.random() * 90; tg.moveTo(0, y); tg.lineTo(260, y + (Math.random() - 0.5) * 40); tg.stroke(); }
+    const spot = { "_ 6 _ _": [0.24, 0.12, -0.2], "_ _ _ 2": [0.76, 0.88, 0.15], "0 _ _ _": [0.77, 0.13, 0.25], "_ _ 2 _": [0.25, 0.86, -0.12] }[note] || [0.25, 0.12, -0.15];
+    g.save(); g.translate(749 * spot[0], 875 * spot[1]); g.rotate(spot[2]); g.globalAlpha = 0.5; g.drawImage(tc, -130, -45); g.restore();
+  } else if (note) {
+    g.fillStyle = "#914800"; g.textAlign = "center"; g.textBaseline = "top";
+    const fs = 54, lh = fs * 1.3, max = 749 * 0.76;
+    g.font = `700 ${fs}px "Sound of Letter", cursive`;
+    let y = 875 * 0.14;
+    for (const para of note.split("\n")) {
+      let line = "";
+      for (const word of para.split(" ")) {
+        const t = line ? line + " " + word : word;
+        if (g.measureText(t).width > max && line) { g.fillText(line, 749 / 2, y); y += lh; line = word; } else line = t;
+      }
+      g.fillText(line, 749 / 2, y); y += lh;
+    }
+  }
+  return c;
+}
+
+// a photo cropped to fill a given shape, centred
+function coverCanvas(img, aspect) {
+  const H2 = 700, W2 = Math.round(H2 * aspect), [c, g] = cnv(W2, H2);
+  const k = Math.max(W2 / img.width, H2 / img.height), sw = W2 / k, sh = H2 / k;
+  g.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, 0, 0, W2, H2);
+  return c;
+}
+
+// polaroid: the frame from the Figma file with a picture in its window
+const PWIN = { l: 0.1028, r: 0.889, t: 0.0994, b: 0.775 };   // the black window in the Figma frame
+function polaroidCanvas(frame, paper, n, pic, caption) {
+  const [c, g] = cnv(749, 875);
+  if (frame) g.drawImage(frame, 0, 0, 749, 875);
+  else {                                       // stand-in frame until the Figma file's PNG is in assets/
+    g.drawImage(paper, 0, 0, 749, 875);
+    g.globalCompositeOperation = "multiply"; g.fillStyle = "#f4f1ea"; g.fillRect(0, 0, 749, 875);
+    g.globalCompositeOperation = "source-over";
+  }
+  const x = PWIN.l * 749, y = PWIN.t * 875, w = (PWIN.r - PWIN.l) * 749, h = (PWIN.b - PWIN.t) * 875;
+  if (pic) {                                   // cover-fit the photo into the window
+    const k = Math.max(w / pic.width, h / pic.height), sw = w / k, sh = h / k;
+    g.drawImage(pic, (pic.width - sw) / 2, (pic.height - sh) / 2, sw, sh, x, y, w, h);
+  } else g.drawImage(photo(n, Math.round(w), Math.round(h)), x, y, w, h);
+  g.strokeStyle = "rgba(0,0,0,.18)"; g.lineWidth = 2; g.strokeRect(x, y, w, h);
+  if (caption) {                               // handwritten on the wide bottom strip, up to two lines
+    const max = w * 0.98, cy = 875 * 0.868;
+    const split = (fs) => {
+      g.font = `700 ${fs}px "Sound of Letter", cursive`;
+      if (g.measureText(caption).width <= max) return [caption];
+      const words = caption.split(" ");
+      let best = null;
+      for (let i = 1; i < words.length; i++) {
+        const a = words.slice(0, i).join(" "), b = words.slice(i).join(" ");
+        const wmax = Math.max(g.measureText(a).width, g.measureText(b).width);
+        if (!best || wmax < best.w) best = { w: wmax, lines: [a, b] };
+      }
+      return best && best.w <= max ? best.lines : null;
+    };
+    let fs = 62, lines = split(fs);
+    while ((!lines || lines.length * fs * 1.05 > 875 * 0.17) && fs > 26) { fs -= 2; lines = split(fs); }
+    lines = lines || [caption];
+    g.fillStyle = "#914800"; g.textAlign = "center"; g.textBaseline = "middle";
+    g.save(); g.translate(749 / 2, cy); g.rotate(-0.015); g.globalAlpha = 0.92;
+    lines.forEach((ln, i) => g.fillText(ln, 0, (i - (lines.length - 1) / 2) * fs * 1.05));
+    g.restore();
+  }
+  return c;
+}
+
+
+function sealCanvas() {
+  const [c, g] = cnv(256, 256);
+  const r = g.createRadialGradient(100, 90, 10, 128, 128, 128);
+  r.addColorStop(0, "#fbf2e3"); r.addColorStop(0.55, "#ead6b6"); r.addColorStop(1, "#c7a67c");
+  g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+  g.strokeStyle = "rgba(150,110,70,.35)"; g.lineWidth = 6; g.beginPath(); g.arc(128, 128, 92, 0, Math.PI * 2); g.stroke();
+  const heart = new Path2D("M12 21s-7.5-4.6-9.5-9.2C1 8.4 3.2 5 6.6 5c2 0 3.3 1.1 4.4 2.6C12.1 6.1 13.4 5 15.4 5 18.8 5 21 8.4 19.5 11.8 17.5 16.4 12 21 12 21z");
+  g.save(); g.translate(68, 62); g.scale(5, 5);
+  g.fillStyle = "rgba(255,255,255,.55)"; g.translate(-0.3, -0.3); g.fill(heart);
+  g.fillStyle = "#a57a4c"; g.translate(0.5, 0.5); g.fill(heart);
+  g.restore();
+  return c;
+}
+
+// a soft shadow under each flat thing, so it sits on the paper rather than above it
+function contactCanvas() {
+  const [c, g] = cnv(256, 256);
+  g.filter = "blur(10px)"; g.fillStyle = "rgba(45,10,35,.55)"; g.fillRect(28, 28, 200, 200);
+  return c;
+}
+
+function letterCanvas(paper) {
+  const [c, g] = cnv(1536, Math.round(1536 * LH / LW));    // large, so it stays sharp when held up close
+  g.drawImage(paper, 0, 0, c.width, c.height);
+  const body = (letterData.body || "").trim();
+  if (body) {
+    const pad = c.width * 0.075, top = c.height * 0.07, bottom = c.height * 0.94;
+    // Figma: 64px on a 1604px page; shrink only if the letter is too long to fit on the sheet
+    const wrap = (fs) => {
+      g.font = `700 ${fs}px "Sound of Letter", cursive`;
+      const lines = [];
+      for (const para of body.split("\n")) {
+        let line = "";
+        for (const word of para.split(" ")) {
+          const t = line ? line + " " + word : word;
+          if (g.measureText(t).width > c.width - pad * 2 && line) { lines.push(line); line = word; } else line = t;
+        }
+        lines.push(line);
+      }
+      return lines;
+    };
+    let fs = Math.round(c.width * 64 / 1604), lines = wrap(fs);
+    while (lines.length * fs * 1.25 > bottom - top && fs > 20) { fs -= 1; lines = wrap(fs); }
+    g.fillStyle = "#914800"; g.textBaseline = "top";
+    lines.forEach((ln, i) => g.fillText(ln, pad, top + i * fs * 1.25));
+  }
+  return c;
+}
+
+// =============================================================== the secret letter: written in "invisible ink"
+// blank blush paper; the writing browns into view wherever the lighter's flame passes
+const SEC_CARD = [1.02, 0.64];                                          // the butter-yellow card in the envelope
+const SEC_W = 1600, SEC_H = Math.round(1600 * SEC_CARD[1] / SEC_CARD[0]), HEAT = 4;      // heat map is a quarter the size
+function secretPaper(card) {
+  const [c, g] = cnv(SEC_W, SEC_H);
+  g.drawImage(card, 0, 0, SEC_W, SEC_H);
+  return c;
+}
+function secretInk(text) {
+  const [c, g] = cnv(SEC_W, SEC_H);
+  const pad = SEC_W * 0.06, top = SEC_H * 0.07, bottom = SEC_H * 0.94;
+  const wrap = (fs) => {
+    g.font = `700 ${fs}px "Sound of Letter", cursive`;
+    const lines = [];
+    for (const para of text.split("\n")) {
+      let line = "";
+      for (const word of para.split(" ")) {
+        const t = line ? line + " " + word : word;
+        if (g.measureText(t).width > SEC_W - pad * 2 && line) { lines.push(line); line = word; } else line = t;
+      }
+      lines.push(line);
+    }
+    return lines;
+  };
+  let fs = Math.round(SEC_W * 64 / 1604), lines = wrap(fs);
+  while (lines.length * fs * 1.25 > bottom - top && fs > 18) { fs -= 1; lines = wrap(fs); }
+  g.fillStyle = "#6b2a12"; g.textBaseline = "top";                 // lemon-juice brown
+  lines.forEach((ln, i) => g.fillText(ln, pad, top + i * fs * 1.25));
+  return { canvas: c, textBottom: (top + lines.length * fs * 1.25) / SEC_H };
+}
+const secret = { paper: null, ink: null, show: null, heat: null, mix: null, texs: [], parts: [], dirty: false, done: false, full: { v: 0 }, cells: null, need: 0, got: 0 };
+function composeSecret() {
+  const g = secret.show.getContext("2d");
+  g.globalCompositeOperation = "source-over";
+  g.drawImage(secret.paper, 0, 0);
+  if (secret.ink) {
+    const m = secret.mix.getContext("2d");
+    m.globalCompositeOperation = "copy"; m.drawImage(secret.heat, 0, 0, SEC_W, SEC_H);
+    if (secret.full.v > 0) { m.globalCompositeOperation = "source-over"; m.globalAlpha = secret.full.v; m.fillStyle = "#fff"; m.fillRect(0, 0, SEC_W, SEC_H); m.globalAlpha = 1; }
+    // a faint warm scorch where it was heated
+    g.globalCompositeOperation = "multiply"; g.globalAlpha = 0.16; g.drawImage(secret.mix, 0, 0); g.globalAlpha = 1;
+    m.globalCompositeOperation = "source-in"; m.drawImage(secret.ink, 0, 0);
+    g.globalCompositeOperation = "source-over"; g.drawImage(secret.mix, 0, 0);
+  }
+  secret.texs.forEach((t) => { t.needsUpdate = true; });
+  secret.dirty = false;
+}
+function warmSecret(u, v) {           // u, v: 0..1 across the whole opened sheet, v up
+  const hw = SEC_W / HEAT, hh = SEC_H / HEAT, x = u * hw, y = (1 - v) * hh, r = hh * 0.13;
+  const g = secret.heat.getContext("2d");
+  const gr = g.createRadialGradient(x, y, 0, x, y, r);
+  gr.addColorStop(0, "rgba(255,240,220,.5)"); gr.addColorStop(0.6, "rgba(255,240,220,.22)"); gr.addColorStop(1, "rgba(255,240,220,0)");
+  g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  secret.dirty = true;
+  // how much of the writing has been warmed: a coarse grid over the written part
+  if (secret.cells) {
+    const { cols, rows, top, bot } = secret.cells;
+    const cx = Math.floor(u * cols), cy = Math.floor(((1 - v) - top) / (bot - top) * rows);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const i = cx + dx, j = cy + dy;
+      if (i < 0 || j < 0 || i >= cols || j >= rows) continue;
+      const k = j * cols + i;
+      if (!secret.cells.hit[k]) { secret.cells.hit[k] = 1; secret.got++; }
+    }
+  }
+}
+
+// =============================================================== geometry helpers
+function boxUV(geo, minX, maxX, minY, maxY) {
+  const p = geo.attributes.position, uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, (p.getX(i) - minX) / (maxX - minX), (p.getY(i) - minY) / (maxY - minY));
+  uv.needsUpdate = true; return geo;
+}
+const shapeGeo = (pts) => new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, y]) => new THREE.Vector2(x, y))));
+const mat = (map, o = {}) => new THREE.MeshStandardMaterial({ map, roughness: 0.92, metalness: 0, ...o });
+const plane = (w, h, m) => new THREE.Mesh(new THREE.PlaneGeometry(w, h), m);
+let contactTex;
+function contact(w, h, parent, z = -0.0004) {
+  const m = plane(w * 1.16, h * 1.16, new THREE.MeshBasicMaterial({ map: contactTex, transparent: true, depthWrite: false, opacity: 0.55 }));
+  m.position.set(0.012, -0.02, z);
+  m.renderOrder = -1;
+  parent.add(m);
+  return m;
+}
+
+// a letter folded in half: top half + bottom half hinged at the fold; the fold line slides to the centre as it opens
+function foldedLetter(g, canvas) {
+  const lt = tex(canvas);
+  const topT = lt.clone(); topT.repeat.set(1, 0.5); topT.offset.set(0, 0.5); topT.needsUpdate = true;
+  const botT = lt.clone(); botT.repeat.set(1, 0.5); botT.needsUpdate = true;
+  const root = new THREE.Group();
+  const top = plane(LW, HALF, mat(topT, { side: THREE.DoubleSide })); top.position.y = HALF / 2;
+  const hinge = new THREE.Group();
+  const bottom = plane(LW, HALF, mat(botT, { side: THREE.DoubleSide })); bottom.position.y = -HALF / 2;
+  hinge.add(bottom); root.add(top, hinge); g.add(root);
+  top.castShadow = bottom.castShadow = true;
+  contact(LW, HALF, g);
+  return { root, hinge, v: FOLDED, top, bottom, texs: [topT, botT] };
+}
+
+// =============================================================== the scene's objects
+const env = new THREE.Group();                // the envelope, lying flat
+scene.add(env);
+let envShadow;
+const motion = () => ({ rz: 0, tx: 0, ty: 0, vrz: 0, vtx: 0, vty: 0, velX: 0, velY: 0, glideX: 0, glideY: 0 });
+let envRot = rad(-3);
+const dragEnv = { obj: env, grab: { v: 0 }, layer: 0, m: motion(), turn(dr) { envRot += dr; },
+  get() { return { x: env.position.x, y: env.position.y }; }, set(x, y) { env.position.x = x; env.position.y = y; } };
+let flapPivot;
+const items = [];      // things inside the envelope
+let secretItem = null;
+let lighter = null;    // the lighter on the table; opens with the code hidden on the polaroid backs
+const polaroids = [];  // photos on the table
+const pickables = [];
+
+function tag(obj, ref) { obj.traverse((o) => { if (o.isMesh) o.userData.ref = ref; }); pickables.push(obj); }
+
+async function build() {
+  const [velvetImg, paper, frame] = await Promise.all([loadImg("assets/velvet.jpg"), loadImg("assets/paper.jpg"), loadImg("assets/polaroid.png")]);
+  try { await document.fonts.load('700 40px "Sound of Letter"'); } catch (e) {}
+  contactTex = tex(contactCanvas());
+
+  // ---------- envelope
+  const backIn = plane(W, H, mat(tex(velvet(velvetImg, "rgba(25,0,8,.42)"))));
+  backIn.position.z = Z.back;
+  const pocket = new THREE.Mesh(
+    boxUV(shapeGeo([[-W / 2, -H / 2], [W / 2, -H / 2], [W / 2, H / 2], [0, NOTCH], [-W / 2, H / 2]]), -W / 2, W / 2, -H / 2, H / 2),
+    mat(tex(velvet(velvetImg, null, pocketPaint))));
+  pocket.position.z = Z.pocket;
+  pocket.castShadow = true;
+
+  flapPivot = new THREE.Group();
+  flapPivot.position.set(0, H / 2, Z.flapClosed);
+  const fGeo = boxUV(shapeGeo([[-W / 2, 0], [0, -FLAP_H], [W / 2, 0]]), -W / 2, W / 2, -FLAP_H, 0);
+  const flap = new THREE.Mesh(fGeo, mat(tex(velvet(velvetImg, null, flapPaint))));
+  const flapIn = new THREE.Mesh(fGeo, mat(tex(velvet(velvetImg, "rgba(25,0,8,.34)")), { side: THREE.BackSide }));
+  flap.castShadow = true;
+  const sealSide = new THREE.MeshStandardMaterial({ color: 0xd9c09a, roughness: 0.45 });
+  const seal = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.105, 0.016, 48),
+    [sealSide, new THREE.MeshStandardMaterial({ map: tex(sealCanvas()), roughness: 0.4 }), sealSide]);
+  seal.rotation.x = Math.PI / 2;
+  seal.position.set(0, -FLAP_H + 0.07, 0.009);
+  flapPivot.add(flap, flapIn, seal);
+
+  env.add(backIn, pocket, flapPivot);
+  envShadow = contact(W, H, env, 0.0002);
+  env.userData.kind = "envelope";
+  tag(env, { kind: "envelope" });
+
+  // ---------- what's inside, back to front: [card, size, tucked pose, fanned-out pose]
+  const papers = { butter: "#efe0ae", blue: "#aebfdc", sage: "#adbb9f" };
+  const insidePics = await Promise.all((window.ENVELOPE_PHOTOS || []).map(loadImg));
+  const specs = [
+    { kind: lockedSecret ? "secret" : "card", color: papers.butter, w: SEC_CARD[0], h: SEC_CARD[1], photo: null, fan: [0.24, 0.98, 7] },
+    { kind: "card", color: papers.blue, w: 0.86, h: 0.98, photo: [0.66, 0.8, 0.03, 2], src: 1, fan: [-0.34, 0.8, -10] },
+    { kind: "print", w: 1.34, h: 1.34 * 788 / 1400, src: 0, fan: [0.14, 0.56, 4] },     // bare photo, no card
+    { kind: "letter", w: LW, h: HALF, fan: [-0.06, 0.3, -3] },
+  ];
+  if (lockedSecret) {
+    secret.paper = secretPaper(tintedPaper(paper, papers.butter));
+    [secret.show] = cnv(SEC_W, SEC_H); [secret.heat] = cnv(SEC_W / HEAT, SEC_H / HEAT); [secret.mix] = cnv(SEC_W, SEC_H);
+  }
+  specs.forEach((sp, i) => {
+    const g = new THREE.Group();
+    const z = 0.003 + i * 0.0016;
+    let fold = null;
+    if (sp.kind === "print") {
+      const img = insidePics[sp.src];
+      const pic = plane(sp.w, sp.h, mat(tex(img ? coverCanvas(img, sp.w / sp.h) : photo(0)), { roughness: 0.5 }));
+      pic.castShadow = true; g.add(pic);
+      contact(sp.w, sp.h, g);
+    } else if (sp.kind === "secret") {
+      const t = tex(secret.show);
+      const card = plane(sp.w, sp.h, mat(t));
+      card.castShadow = true; g.add(card);
+      contact(sp.w, sp.h, g);
+      secret.texs = [t]; secret.parts = [card];
+      composeSecret();
+    } else if (sp.kind === "card") {
+      const card = plane(sp.w, sp.h, mat(tex(tintedPaper(paper, sp.color))));
+      card.castShadow = true; g.add(card);
+      if (sp.photo) {
+        const [pw, ph, py, n] = sp.photo;
+        const img = insidePics[sp.src];
+        const pic = plane(pw, ph, mat(tex(img ? coverCanvas(img, pw / ph) : photo(n)), { roughness: 0.55 }));
+        pic.position.set(0, py, 0.0004); g.add(pic);
+      }
+      contact(sp.w, sp.h, g);
+    } else {
+      fold = foldedLetter(g, letterCanvas(paper));
+    }
+    env.add(g);
+    const it = {
+      kind: "item", obj: g, parent: env, z, i, fold,
+      size: sp.w === LW ? [LW, LH] : [sp.w, sp.h],
+      tucked: [0, sp.w === LW ? -0.06 : -0.02, 0], fan: sp.fan,
+      out: { v: 0 }, lift: { v: 0 }, shadow: g.children.find((c) => c.material && c.material.map === contactTex),
+    };
+    items.push(it);
+    tag(g, it);
+    if (sp.kind === "secret") secretItem = it;     // looks like a blank sheet until the flame warms it
+  });
+
+  // ---------- polaroids scattered on the table
+  const pols = window.POLAROIDS || [{}, {}, {}, {}];
+  const pics = await Promise.all(pols.map((d) => d.photo ? loadImg(d.photo) : null));
+  for (let n = 0; n < Math.min(4, pols.length); n++) {
+    const g = new THREE.Group();
+    const p = plane(PW, PH, mat(tex(polaroidCanvas(frame, paper, n + 1, pics[n], pols[n].caption || "")), { roughness: 0.6, transparent: !!frame, alphaTest: frame ? 0.5 : 0 }));
+    p.castShadow = true;
+    const back = plane(PW, PH, mat(tex(polaroidBack(frame, paper, pols[n].back || "")), { roughness: 0.8, transparent: !!frame, alphaTest: frame ? 0.5 : 0 }));
+    back.rotation.y = Math.PI; back.position.z = -0.0006;
+    g.add(p, back);
+    const sh = contact(PW, PH, g, -0.0025);
+    scene.add(g);
+    const pol = { kind: "polaroid", obj: g, parent: scene, z: 0.004, size: [PW, PH], home: [0, 0, 0], lift: { v: 0 }, shadow: sh,
+      grab: { v: 0 }, flip: { v: 0 }, intro: { v: 0 }, from: [0, 0, 0], layer: 0, m: motion(), turn(dr) { this.home[2] += THREE.MathUtils.radToDeg(dr); }, get() { return { x: this.home[0], y: this.home[1] }; }, set(x, y) { this.home[0] = x; this.home[1] = y; } };
+    polaroids.push(pol);
+    tag(g, pol);
+  }
+
+  tableImg = await loadImg("assets/background.jpg");
+  lighter = buildLighter();
+}
+
+// =============================================================== the lighter: brass, flip-top lid, locked by 4 little digit windows
+const LT = { w: 0.27, h: 0.42, d: 0.085, body: 0.6 };
+const LT_TOP = -LT.h / 2 + LT.h * LT.body, LID_H = LT.h * (1 - LT.body);
+function roundedShape(x0, y0, w, h, rTop, rBot) {
+  const sh = new THREE.Shape();
+  sh.moveTo(x0 + rBot, y0); sh.lineTo(x0 + w - rBot, y0); sh.quadraticCurveTo(x0 + w, y0, x0 + w, y0 + rBot);
+  sh.lineTo(x0 + w, y0 + h - rTop); sh.quadraticCurveTo(x0 + w, y0 + h, x0 + w - rTop, y0 + h);
+  sh.lineTo(x0 + rTop, y0 + h); sh.quadraticCurveTo(x0, y0 + h, x0, y0 + h - rTop);
+  sh.lineTo(x0, y0 + rBot); sh.quadraticCurveTo(x0, y0, x0 + rBot, y0);
+  return sh;
+}
+function brass(g, w, h) {
+  const gr = g.createLinearGradient(0, 0, w, 0);
+  [["#7d5a22", 0], ["#c9a15a", 0.16], ["#f4e0a6", 0.3], ["#b88c3e", 0.5], ["#e9cd86", 0.72], ["#8c6628", 1]].forEach(([c, t]) => gr.addColorStop(t, c));
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 260; i++) {                         // brushed lines
+    g.strokeStyle = `rgba(${Math.random() < 0.5 ? "255,245,210" : "70,45,10"},${Math.random() * 0.12})`;
+    const x = Math.random() * w; g.beginPath(); g.moveTo(x, 0); g.lineTo(x + (Math.random() - 0.5) * 6, h); g.stroke();
+  }
+}
+const HEART = new Path2D("M12 21s-7.5-4.6-9.5-9.2C1 8.4 3.2 5 6.6 5c2 0 3.3 1.1 4.4 2.6C12.1 6.1 13.4 5 15.4 5 18.8 5 21 8.4 19.5 11.8 17.5 16.4 12 21 12 21z");
+// painted with the table's own lilac paper, so it all but disappears into it
+let tableImg = null;
+function lilac(g, w, h, seed) {
+  if (tableImg) { const sw = tableImg.width * 0.18, sh = sw * h / w; g.drawImage(tableImg, tableImg.width * (0.2 + seed * 0.4), tableImg.height * 0.3, sw, sh, 0, 0, w, h); }
+  else { g.fillStyle = "#bd96be"; g.fillRect(0, 0, w, h); }
+  g.globalCompositeOperation = "multiply"; g.fillStyle = "#ddc9dd"; g.fillRect(0, 0, w, h);   // lit from above it reads lighter; tone it down
+  g.globalCompositeOperation = "source-over";
+}
+const DIAL = { bw: 84, bh: 100, gap: 22, wy: 0.47, up: 0.33, dn: 0.82 };    // where the dials sit on the face (fractions of its height)
+const faceSize = () => [540, Math.round(540 * LT.h * LT.body / LT.w)];
+function lighterFace(code, open, held) {
+  const [w, h] = faceSize(), [c, g] = cnv(w, h);
+  lilac(g, w, h, 0);
+  if (!held) return c;                                        // on the table: nothing but the table's own colour
+  g.save(); g.translate(w / 2, h * 0.14); g.scale(2.6, 2.6); g.translate(-12, -13);    // a little pressed heart
+  g.fillStyle = "rgba(255,240,255,.25)"; g.translate(0.25, 0.3); g.fill(HEART);
+  g.fillStyle = "rgba(90,50,95,.25)"; g.translate(-0.25, -0.3); g.fill(HEART); g.restore();
+  const { bw, bh, gap } = DIAL, x0 = (w - (bw * 4 + gap * 3)) / 2, y0 = h * DIAL.wy;
+  for (let i = 0; i < 4; i++) {
+    const x = x0 + i * (bw + gap), cx = x + bw / 2;
+    g.fillStyle = "rgba(80,45,85,.45)"; g.beginPath(); g.roundRect(x, y0, bw, bh, 12); g.fill();
+    g.fillStyle = "#efe3ee"; g.beginPath(); g.roundRect(x + 6, y0 + 6, bw - 12, bh - 12, 8); g.fill();
+    g.fillStyle = open ? "#2c6b3a" : "#5a1020"; g.font = `700 74px "Sound of Letter", cursive`; g.textAlign = "center"; g.textBaseline = "middle";
+    g.fillText(code[i], cx, y0 + bh / 2 + 5);
+    const sh = g.createLinearGradient(0, y0, 0, y0 + bh);
+    sh.addColorStop(0, "rgba(40,0,40,.45)"); sh.addColorStop(0.3, "rgba(0,0,0,0)"); sh.addColorStop(0.7, "rgba(0,0,0,0)"); sh.addColorStop(1, "rgba(40,0,40,.45)");
+    g.fillStyle = sh; g.fillRect(x + 6, y0 + 6, bw - 12, bh - 12);
+    if (!open) {                                              // up and down arrows
+      g.fillStyle = "rgba(80,40,85,.7)";
+      const tri = (y, d) => { g.beginPath(); g.moveTo(cx - 22, y); g.lineTo(cx + 22, y); g.lineTo(cx, y - d * 24); g.closePath(); g.fill(); };
+      tri(h * DIAL.up + 12, 1); tri(h * DIAL.dn - 12, -1);
+    }
+  }
+  return c;
+}
+// which arrow a point on the face is: { i: dial 0..3, d: +1 up / -1 down }, or null
+function dialAt(u, v) {
+  const [w, h] = faceSize(), x = u * w, y = (1 - v) * h, { bw, gap } = DIAL, x0 = (w - (bw * 4 + gap * 3)) / 2;
+  const i = Math.floor((x - x0 + gap / 2) / (bw + gap));
+  if (i < 0 || i > 3 || y < h * 0.22) return null;
+  return { i, d: y < h * DIAL.wy + DIAL.bh / 2 ? 1 : -1 };
+}
+function lidFace() {
+  const w = 540, h = Math.round(540 * LID_H / LT.w), [c, g] = cnv(w, h);
+  lilac(g, w, h, 0.5);
+  return c;
+}
+function chimneyFace() {
+  const [c, g] = cnv(256, 256);
+  const gr = g.createLinearGradient(0, 0, 256, 0); gr.addColorStop(0, "#8d9096"); gr.addColorStop(0.5, "#e3e5e8"); gr.addColorStop(1, "#7b7e84");
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+  g.fillStyle = "#2b2d31";
+  for (let r = 0; r < 3; r++) for (let k = 0; k < 4; k++) { g.beginPath(); g.arc(40 + k * 58, 70 + r * 62, 15, 0, Math.PI * 2); g.fill(); }
+  return c;
+}
+function flameCanvas(core) {
+  const [c, g] = cnv(128, 256);
+  g.filter = core ? "blur(4px)" : "blur(14px)";
+  const gr = g.createRadialGradient(64, 196, 4, 64, 170, core ? 70 : 110);
+  if (core) { gr.addColorStop(0, "rgba(255,255,240,1)"); gr.addColorStop(0.35, "rgba(255,222,120,.95)"); gr.addColorStop(0.75, "rgba(255,130,30,.6)"); gr.addColorStop(1, "rgba(255,80,0,0)"); }
+  else { gr.addColorStop(0, "rgba(255,170,60,.7)"); gr.addColorStop(1, "rgba(255,90,0,0)"); }
+  g.fillStyle = gr;
+  g.beginPath(); g.moveTo(64, core ? 30 : 8);
+  g.bezierCurveTo(core ? 98 : 120, 120, core ? 100 : 124, 210, 64, core ? 226 : 246);
+  g.bezierCurveTo(core ? 28 : 4, 210, core ? 30 : 8, 120, 64, core ? 30 : 8);
+  g.fill();
+  if (core) { g.filter = "blur(6px)"; g.fillStyle = "rgba(90,130,255,.55)"; g.beginPath(); g.ellipse(64, 214, 16, 14, 0, 0, Math.PI * 2); g.fill(); }
+  return c;
+}
+function buildLighter() {
+  const lg = new THREE.Group();
+  const ex = { depth: LT.d - 0.012, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.006, bevelSegments: 3, curveSegments: 6 };
+  const sideM = new THREE.MeshStandardMaterial({ color: 0xb48fb6, roughness: 0.9 });
+  const bodyTex = tex(lighterFace("", false));
+  const bodyGeo = boxUV(new THREE.ExtrudeGeometry(roundedShape(-LT.w / 2 + 0.006, -LT.h / 2 + 0.006, LT.w - 0.012, LT.h * LT.body - 0.008, 0.004, 0.03), ex), -LT.w / 2, LT.w / 2, -LT.h / 2, LT_TOP);
+  const body = new THREE.Mesh(bodyGeo, [new THREE.MeshStandardMaterial({ map: bodyTex, roughness: 0.9 }), sideM]);
+  body.position.z = 0.006; body.castShadow = true;
+  // chimney and wheel, hidden under the lid until it opens
+  const chim = new THREE.Mesh(new THREE.BoxGeometry(LT.w * 0.6, LID_H * 0.78, LT.d * 0.62),
+    [sideM, sideM, sideM, sideM, new THREE.MeshStandardMaterial({ map: tex(chimneyFace()), roughness: 0.4, metalness: 0.3 }), sideM]);
+  chim.position.set(LT.w * 0.12, LT_TOP + LID_H * 0.39, LT.d * 0.4);
+  const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, LT.d * 0.5, 20), new THREE.MeshStandardMaterial({ color: 0x55575c, roughness: 0.5, metalness: 0.5 }));
+  wheel.rotation.x = Math.PI / 2; wheel.position.set(-LT.w * 0.3, LT_TOP + LID_H * 0.62, LT.d * 0.42);
+  const lidPivot = new THREE.Group();
+  lidPivot.position.set(LT.w / 2, LT_TOP, 0.006);
+  const lidGeo = boxUV(new THREE.ExtrudeGeometry(roundedShape(-LT.w + 0.006, 0.002, LT.w - 0.012, LID_H - 0.008, 0.03, 0.004), ex), -LT.w, 0, 0, LID_H);
+  const lid = new THREE.Mesh(lidGeo, [new THREE.MeshStandardMaterial({ map: tex(lidFace()), roughness: 0.9 }), sideM]);
+  lid.castShadow = true;
+  lidPivot.add(lid);
+  // the flame: two soft glowing layers and a warm light that lights the paper
+  const flame = new THREE.Group();
+  flame.position.set(LT.w * 0.12, LT_TOP + LID_H * 0.78, LT.d * 0.75);
+  const fm = (core) => new THREE.MeshBasicMaterial({ map: tex(flameCanvas(core)), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  const glow = plane(0.3, 0.6, fm(false)); glow.position.y = 0.2;
+  const core = plane(0.13, 0.26, fm(true)); core.position.y = 0.1;
+  glow.renderOrder = core.renderOrder = 30;
+  const light = new THREE.PointLight(0xffa04a, 0, 2.2, 1.6); light.position.set(0, 0.12, 0.12);
+  flame.add(glow, core, light);
+  flame.visible = false;
+  lg.add(body, chim, wheel, lidPivot, flame);
+  const sh = contact(LT.w, LT.h, lg, -0.0004);
+  scene.add(lg);
+  const lt = { kind: "lighter", obj: lg, parent: scene, z: 0, size: [LT.w, LT.h], home: [0, 0, 0], lift: { v: 0 }, shadow: sh, heldFrac: 0.62, heldY: 0, code: "0000",
+    grab: { v: 0 }, layer: 0, m: motion(), lid: { v: 0 }, lit: { v: 0 }, burn: { v: 0 }, open: false, lidPivot, solid: [body, lid], flame, glow, core, light, wheel, bodyTex,
+    turn(dr) { this.home[2] += THREE.MathUtils.radToDeg(dr); }, get() { return { x: this.home[0], y: this.home[1] }; }, set(x, y) { this.home[0] = x; this.home[1] = y; } };
+  tag(lg, lt);
+  return lt;
+}
+function showLighterCode() {
+  lighter.bodyTex.image = lighterFace(lighter.code, lighter.open, S.held === lighter); lighter.bodyTex.needsUpdate = true;
+}
+async function lightUp() {
+  await tween(lighter.lid, "v", 1, 450, 0, easeOutBack);
+  tween(lighter.wheel.rotation, "y", lighter.wheel.rotation.y - 4, 260);
+  await sleep(160);
+  lighter.flame.visible = true;
+  await tween(lighter.lit, "v", 1, 380, 0, easeOutBack);
+}
+async function putOut() {
+  await tween(lighter.lit, "v", 0, 200);
+  lighter.flame.visible = false;
+  await tween(lighter.lid, "v", 0, 380);
+}
+
+// turning a dial on the held lighter; when the four digits are right, the secret letter's lock opens
+let checkTimer = 0;
+function turnDial(x, y) {
+  ndc.set((x / innerWidth) * 2 - 1, -(y / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObject(lighter.solid[0], false)[0];
+  if (!hit || !hit.uv) return false;
+  const a = dialAt(hit.uv.x, hit.uv.y);
+  if (!a) return true;
+  const c = lighter.code.split("");
+  c[a.i] = String((+c[a.i] + a.d + 10) % 10);
+  lighter.code = c.join("");
+  showLighterCode();
+  clearTimeout(checkTimer);
+  const tried = lighter.code;
+  checkTimer = setTimeout(async () => {
+    let text;
+    try { text = await openSecret(tried); } catch (e) { return; }
+    if (lighter.open || tried !== lighter.code || S.held !== lighter) return;
+    const ink = secretInk(text.trim());
+    secret.ink = ink.canvas;
+    secret.cells = { cols: 16, rows: 10, top: 0.06, bot: ink.textBottom, hit: new Uint8Array(16 * 10) };
+    secret.need = Math.round(16 * 10 * 0.6);
+    lighter.open = true; showLighterCode();
+    S.busy = true; await sleep(300); await lightUp(); S.busy = false;
+  }, 350);
+  return true;
+}
+
+// =============================================================== layout (fits phone and iPad, portrait and landscape)
+let camZ = 8, lastShape = null, bounds = { x: 2, y: 2 };
+const clampTo = (v) => { v.x = THREE.MathUtils.clamp(v.x, -bounds.x + 0.25, bounds.x - 0.25); v.y = THREE.MathUtils.clamp(v.y, -bounds.y + 0.25, bounds.y - 0.25); };
+function layout() {
+  const w = innerWidth, h = innerHeight, aspect = w / h;
+  renderer.setSize(w, h, false);
+  camera.aspect = aspect; camera.updateProjectionMatrix();
+
+  let boxW, boxH, P;
+  const shape = aspect < 0.85 ? "portrait" : "landscape";
+  const keep = shape === lastShape;          // same orientation: keep where things were moved to
+  if (polaroids.length) lastShape = shape;  // only once everything exists (the site may be resized while locked)
+  if (aspect < 0.85) {                      // portrait: polaroids above and below
+    boxW = aspect < 0.6 ? 2.6 : 3.05; boxH = boxW / aspect;
+    const X = boxW / 2, Y = boxH / 2;
+    P = [[-X + 0.66, Y - 0.84, 16], [X - 0.7, Y - 0.7, -11], [-X + 0.72, -Y + 0.95, -23], [X - 0.8, -Y + 1.22, 8], [X - 0.32, -Y + 0.27, 96]];     // lighter: tucked in the bottom-right corner
+  } else {                                  // landscape: polaroids left and right
+    boxH = Math.max(3.1, 4.3 / aspect); boxW = boxH * aspect;
+    const X = boxW / 2;
+    P = [[-X + 0.8, 0.8, 18], [-1.08, -0.66, -12], [X - 0.95, 0.9, -9], [X - 0.72, -0.52, 22], [-X + 0.36, -boxH / 2 + 0.3, 84]];     // lighter: bottom-left corner
+  }
+  bounds = { x: boxW / 2, y: boxH / 2 };
+  if (!keep) {
+    env.position.x = 0; env.position.y = -0.42;
+    envRot = rad(-3);
+    polaroids.forEach((p, k) => { p.home = P[k].slice(); });
+    if (lighter) lighter.home = P[4].slice();
+  } else {
+    clampTo(env.position); [...polaroids, lighter].filter(Boolean).forEach((p) => { const v = { x: p.home[0], y: p.home[1] }; clampTo(v); p.home[0] = v.x; p.home[1] = v.y; });
+  }
+  camZ = boxH / 2 / FOV_T;
+  camera.position.set(0, 0, camZ);
+  camera.lookAt(0, 0, 0);
+  scrim.position.z = LIFT_Z - 0.25;
+}
+addEventListener("resize", layout);
+
+// =============================================================== animation helpers
+const tweens = [];
+const ease = (t) => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const easeOutBack = (t) => 1 + 2.4 * Math.pow(t - 1, 3) + 1.4 * Math.pow(t - 1, 2);
+function tween(obj, key, to, ms, delay = 0, fn = ease) {
+  for (let i = tweens.length - 1; i >= 0; i--) if (tweens[i].obj === obj && tweens[i].key === key) tweens.splice(i, 1);
+  return new Promise((done) => tweens.push({ obj, key, from: obj[key], to, t0: performance.now() + delay, ms, done, fn }));
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// =============================================================== what a tap does
+const S = { flap: { v: 0 }, open: false, busy: false, held: null };
+
+async function openEnvelope() {
+  S.busy = true;
+  await tween(S.flap, "v", Math.PI, 750);
+  await Promise.all(items.map((it, k) => tween(it.out, "v", 1, 700, k * 120)));
+  S.open = true; S.busy = false;
+}
+async function closeEnvelope() {
+  S.busy = true;
+  await Promise.all(items.map((it, k) => tween(it.out, "v", 0, 600, (items.length - 1 - k) * 100)));
+  await tween(S.flap, "v", 0, 700);
+  S.open = false; S.busy = false;
+}
+async function pickUp(thing) {
+  S.busy = true; S.held = thing;
+  await tween(thing.lift, "v", 1, 800);
+  if (thing.fold) await tween(thing.fold, "v", 0, 900);          // the letter opens up in your hands
+  if (thing === lighter) {
+    showLighterCode();
+    if (lighter.open) await lightUp();
+  }
+  if (thing === secretItem && lighter.open && !secret.done) await tween(lighter.burn, "v", 1, 700);   // the lighter comes over
+  S.busy = false;
+}
+async function putDown() {
+  const thing = S.held;
+  S.busy = true;
+  if (thing === lighter && lighter.lit.v > 0) await putOut();
+  if (thing === secretItem && lighter.burn.v > 0) { burn.on = false; await tween(lighter.burn, "v", 0, 600); }
+  if (thing.flip && thing.flip.v > 0.001) await tween(thing.flip, "v", 0, 500);
+  if (thing.fold) await tween(thing.fold, "v", FOLDED, 700);
+  await tween(thing.lift, "v", 0, 750);
+  S.held = null; S.busy = false;
+  if (thing === lighter) showLighterCode();                  // back to plain lilac on the table
+}
+
+// burning: the flame follows your finger over the secret letter
+const burn = { on: false, x: 0, y: 0, vx: 0 };
+const burning = () => S.held === secretItem && lighter && lighter.burn.v > 0.99 && !secret.done;
+function warmAt(x, y) {
+  const fy = y - flameLift();
+  ndc.set((x / innerWidth) * 2 - 1, -(fy / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObjects(secret.parts, false)[0];
+  if (!hit) return;
+  warmSecret(hit.uv.x, hit.uv.y);
+  if (secret.got >= secret.need && !secret.finishing) finishSecret();
+}
+const flameLift = () => Math.min(innerWidth, innerHeight) * 0.11;    // the flame burns a little above your fingertip
+async function finishSecret() {
+  secret.finishing = true;
+  await tween(secret.full, "v", 1, 1600);
+  secret.done = true; burn.on = false;
+  await tween(lighter.burn, "v", 0, 700);
+  lighter.lit.v = 0; lighter.flame.visible = false; lighter.lid.v = 0;
+}
+
+function onTap(x, y) {
+  if (S.busy) return;
+  if (S.held) {
+    if (burning() && pick(x, y) === secretItem) return;          // a dab of the flame, not a put-down
+    if (S.held === lighter && !lighter.open && pick(x, y) === lighter && turnDial(x, y)) return;
+    // tapping a held polaroid turns it over; tapping anywhere else puts it down
+    if (S.held.flip && pick(x, y) === S.held) tween(S.held.flip, "v", Math.round(S.held.flip.v) ? 0 : 1, 650);
+    else putDown();
+    return;
+  }
+  const ref = pick(x, y);
+  if (!ref) return;
+  if (ref.kind === "polaroid" || ref.kind === "lighter") pickUp(ref);
+  else if (ref.kind === "item" && S.open) pickUp(ref);
+  else if (ref.kind === "envelope" || ref.kind === "item") (S.open ? closeEnvelope() : openEnvelope());
+}
+
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+function pick(x, y) {
+  ndc.set((x / innerWidth) * 2 - 1, -(y / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const shown = (o) => { for (; o; o = o.parent) if (!o.visible) return false; return true; };
+  const hits = ray.intersectObjects(pickables, true).filter((h) => h.object.material.map !== contactTex && shown(h.object) && !(lighter && lighter.burn.v > 0 && h.object.userData.ref === lighter));
+  return hits.length ? hits[0].object.userData.ref : null;
+}
+
+// a tap opens / picks up; a drag slides the envelope or a polaroid around the table
+const el = renderer.domElement;
+const tablePlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), hitP = new THREE.Vector3();
+let down = null;
+function tablePoint(x, y) {
+  ndc.set((x / innerWidth) * 2 - 1, -(y / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  return ray.ray.intersectPlane(tablePlane, hitP) ? hitP.clone() : null;
+}
+// stacking: the last thing you moved sits on top
+const order = [];          // envelope and polaroids, bottom to top
+const LAYER = 0.025;
+function raise(d) { order.splice(order.indexOf(d), 1); order.push(d); order.forEach((o, k) => { o.layer = k; }); }
+
+el.addEventListener("pointerdown", (e) => {
+  if (down) return;                          // one finger at a time
+  down = { x: e.clientX, y: e.clientY, id: e.pointerId, drag: null };
+  if (S.busy) return;
+  if (S.held) {
+    if (S.held.flip && pick(e.clientX, e.clientY) === S.held) { down.turn = S.held; down.flip0 = S.held.flip.v; }
+    if (burning()) { down.burn = true; burn.on = true; burn.x = e.clientX; burn.y = e.clientY; burn.vx = 0; el.setPointerCapture(e.pointerId); warmAt(e.clientX, e.clientY); }
+    return;
+  }
+  const ref = pick(e.clientX, e.clientY);
+  const d = !ref ? null : ref.kind === "polaroid" || ref.kind === "lighter" ? ref : dragEnv;
+  if (d) { down.target = d; down.start = tablePoint(e.clientX, e.clientY); down.from = d.get(); }
+});
+el.addEventListener("pointermove", (e) => {
+  if (down && down.id === e.pointerId && down.burn) {
+    burn.vx += ((e.clientX - burn.x) - burn.vx) * 0.3;
+    burn.x = e.clientX; burn.y = e.clientY;
+    if (burning()) warmAt(e.clientX, e.clientY);
+    return;
+  }
+  if (down && down.id === e.pointerId && down.turn) {
+    // drag sideways to turn the polaroid over with your finger
+    const dx = e.clientX - down.x;
+    if (Math.abs(dx) >= 14 || down.turning) {
+      if (!down.turning) { down.turning = true; el.setPointerCapture(e.pointerId); }
+      down.turn.flip.v = THREE.MathUtils.clamp(down.flip0 + dx / (innerWidth * 0.45), -0.5, 1.5);
+    }
+    return;
+  }
+  if (!down || down.id !== e.pointerId || !down.target) return;
+  if (!down.drag && Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 14) {
+    down.drag = down.target; el.setPointerCapture(e.pointerId);
+    raise(down.drag); tween(down.drag.grab, "v", 1, 180);
+  }
+  if (down.drag) {
+    const p = tablePoint(e.clientX, e.clientY);
+    if (p && down.start) {
+      const v = { x: down.from.x + p.x - down.start.x, y: down.from.y + p.y - down.start.y };
+      clampTo(v);
+      const now = performance.now(), dt = Math.max(8, now - (down.lastT || now - 16)), was = down.drag.get();
+      const m = down.drag.m;
+      m.velX += ((v.x - was.x) / dt - m.velX) * 0.35;    // world units per ms, smoothed
+      m.velY += ((v.y - was.y) / dt - m.velY) * 0.35;
+      down.lastT = now;
+      down.drag.set(v.x, v.y);
+    }
+  }
+});
+el.addEventListener("pointerup", (e) => {
+  if (!down || down.id !== e.pointerId) return;
+  if (down.burn) burn.on = false;
+  if (down.turning) { const f = down.turn.flip; tween(f, "v", Math.abs(f.v - 1) < 0.5 ? 1 : 0, 350); }
+  else if (down.drag) drop(down.drag);
+  else if (Math.hypot(e.clientX - down.x, e.clientY - down.y) < 14) onTap(e.clientX, e.clientY);
+  down = null;
+});
+el.addEventListener("pointercancel", () => { if (down && down.drag) drop(down.drag); burn.on = false; down = null; });
+function drop(d) {
+  const m = d.m;
+  m.glideX = m.velX * 110; m.glideY = m.velY * 110;     // carries on sliding a little after you let go
+  d.turn(m.rz * 0.6); m.rz *= 0.4;                        // keeps part of its swing, like real paper
+  m.velX = m.velY = 0;
+  tween(d.grab, "v", 0, 380, 0, easeOutBack);
+}
+el.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+// =============================================================== per-frame pose of everything
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), qEnvInv = new THREE.Quaternion();
+const Zaxis = new THREE.Vector3(0, 0, 1);
+
+// where a held thing goes, in its parent's space: centred, facing you, sized to fill the screen
+function heldTarget(thing, outP, outQ) {
+  const d = camZ - LIFT_Z, visH = 2 * d * FOV_T, visW = visH * camera.aspect;
+  const [w, h] = thing.size;
+  const s = Math.min(((thing.heldFrac || 0.84) * visH) / h, (0.9 * visW) / w);
+  outP.set(0, (thing.heldY || 0) * visH, LIFT_Z);
+  outQ.setFromAxisAngle(Zaxis, 0);
+  if (thing.parent === env) {
+    env.updateMatrixWorld();
+    env.worldToLocal(outP);
+    qEnvInv.copy(env.quaternion).invert();
+    outQ.premultiply(qEnvInv);
+  }
+  return s;
+}
+
+// while dragged: lifted a hair off the paper, so it grows a touch and its shadow spreads
+function grabLook(o, shadow, g) {
+  if (!g) { if (shadow) { shadow.position.set(0.012, -0.02, shadow.position.z); shadow.scale.setScalar(1); } return; }
+  o.scale.multiplyScalar(1 + 0.04 * g);
+  if (shadow) { shadow.position.set(0.012 + 0.03 * g, -0.02 - 0.05 * g, shadow.position.z); shadow.scale.setScalar(1 + 0.05 * g); }
+}
+function place(thing, homeP, homeQ) {
+  const t = ease(thing.lift.v), o = thing.obj;
+  if (t <= 0) { o.position.copy(homeP); o.quaternion.copy(homeQ); o.scale.setScalar(1); }
+  else {
+    const s = heldTarget(thing, v2, qb);
+    o.position.lerpVectors(homeP, v2, t);
+    o.position.z += Math.sin(t * Math.PI) * 0.25;
+    o.quaternion.slerpQuaternions(homeQ, qb, t);
+    // a little tilt on the way up, like picking a photo off a table
+    o.rotateX(Math.sin(t * Math.PI) * 0.35);
+    o.scale.setScalar(1 + (s - 1) * t);
+  }
+  if (thing.flip && thing.flip.v) o.rotateY(thing.flip.v * Math.PI);
+  if (thing.m) { o.rotateZ(thing.m.rz); o.rotateX(thing.m.tx); o.rotateY(thing.m.ty); }
+  if (thing.grab) grabLook(o, thing.shadow, thing.grab.v);
+  if (thing.shadow) thing.shadow.material.opacity = 0.55 * (1 - Math.min(1, thing.lift.v * 3)) + 0.2 * (thing.grab ? thing.grab.v : 0);
+}
+
+// paper in the air: tilts and swings toward where it is being pulled, then wobbles as it settles
+let lastStep = performance.now();
+function stepMotion(d, dragging) {
+  const m = d.m, now = performance.now(), dt = Math.min(0.05, (now - lastStep) / 1000);
+  if (!dragging) { m.velX *= 0.8; m.velY *= 0.8; }
+  const sx = THREE.MathUtils.clamp(m.velX * 260, -1, 1), sy = THREE.MathUtils.clamp(m.velY * 260, -1, 1);
+  const target = { rz: -sx * 0.32, ty: sx * 0.42, tx: -sy * 0.42 };
+  for (const k of ["rz", "tx", "ty"]) {              // damped spring
+    const vk = "v" + k;
+    m[vk] += ((target[k] - m[k]) * 140 - m[vk] * 13) * dt;
+    m[k] += m[vk] * dt;
+  }
+  if (!dragging && (m.glideX || m.glideY)) {
+    const p = d.get(), v = { x: p.x + m.glideX * 0.18, y: p.y + m.glideY * 0.18 };
+    clampTo(v); d.set(v.x, v.y);
+    m.glideX *= 0.82; m.glideY *= 0.82;
+    if (Math.abs(m.glideX) + Math.abs(m.glideY) < 0.001) m.glideX = m.glideY = 0;
+  }
+}
+
+function frame() {
+  const now = performance.now();
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const t = tweens[i];
+    if (now < t.t0) continue;
+    const k = Math.min(1, (now - t.t0) / t.ms);
+    t.obj[t.key] = t.from + (t.to - t.from) * t.fn(k);
+    if (k >= 1) { tweens.splice(i, 1); t.done(); }
+  }
+
+  env.position.z = dragEnv.layer * LAYER;
+  for (const d of order) stepMotion(d, d === (down && down.drag));
+  env.rotation.set(dragEnv.m.tx, dragEnv.m.ty, envRot + dragEnv.m.rz);
+  env.scale.setScalar(1);
+  grabLook(env, envShadow, dragEnv.grab.v);
+
+  // flap: rotates over its hinge and comes to lie flat on the table above the envelope
+  const a = S.flap.v;
+  flapPivot.rotation.x = -a;
+  flapPivot.position.z = Z.flapClosed + (Z.flapOpen - Z.flapClosed) * THREE.MathUtils.smoothstep(a / Math.PI, 0.35, 0.65);
+
+  // things inside the envelope: slide straight up out of the pocket, then fan out
+  for (const it of items) {
+    const o = it.out.v, rotK = THREE.MathUtils.smoothstep(o, 0.35, 1);
+    v1.set(it.tucked[0] + (it.fan[0] - it.tucked[0]) * rotK, it.tucked[1] + (it.fan[1] - it.tucked[1]) * o, it.z);
+    qa.setFromAxisAngle(Zaxis, rad(it.fan[2]) * rotK);
+    if (it.fold) {
+      it.fold.hinge.rotation.x = it.fold.v;
+      it.fold.root.position.y = -HALF / 2 * (it.fold.v / FOLDED);   // keeps the folded card centred
+      // when opened up, the full sheet is twice as tall; the centre stays put
+    }
+    place(it, v1, qa);
+    // the held thing must draw above the envelope's pocket
+    it.obj.renderOrder = it.lift.v > 0 ? 10 : 0;
+  }
+  for (const p of polaroids) {
+    // opening: each polaroid is tossed in from off the table and lands in its spot
+    const k = p.intro.v, fly = 1 - k;
+    v1.set(p.home[0] + p.from[0] * fly, p.home[1] + p.from[1] * fly, p.z + p.layer * LAYER + Math.sin(k * Math.PI) * 0.6);
+    qa.setFromAxisAngle(Zaxis, rad(p.home[2] + p.from[2] * fly));
+    place(p, v1, qa);
+  }
+
+  if (lighter) {
+    const L = lighter;
+    v1.set(L.home[0], L.home[1], L.layer * LAYER);
+    qa.setFromAxisAngle(Zaxis, rad(L.home[2]));
+    place(L, v1, qa);
+    const up = L.lift.v > 0 || L.burn.v > 0;
+    L.obj.renderOrder = up ? 10 : 0;
+    L.solid.forEach((m) => { m.castShadow = up; });
+    if (!up) L.shadow.material.opacity *= 0.3;
+    if (L.burn.v > 0) {
+      // with the secret letter held: the lighter hovers over it, its flame just above your fingertip
+      const d = camZ - (LIFT_Z + 0.16), visH = 2 * d * FOV_T, visW = visH * camera.aspect;
+      const sc = (0.3 * visH) / LT.h, tipY = LT_TOP + LID_H * 0.78 + 0.16;           // flame tip, in the lighter's own units
+      let sx, sy;
+      if (burn.on) { sx = burn.x; sy = burn.y - flameLift(); }
+      else { sx = innerWidth * 0.82; sy = innerHeight * 0.72; }                       // resting at the side
+      const wx = ((sx / innerWidth) * 2 - 1) * visW / 2, wy = (1 - (sy / innerHeight) * 2) * visH / 2;
+      L.burnPos = L.burnPos || new THREE.Vector3(wx, wy - tipY * sc, LIFT_Z + 0.16);
+      L.burnPos.lerp(v2.set(wx, wy - tipY * sc, LIFT_Z + 0.16), burn.on ? 0.45 : 0.12);
+      burn.vx *= 0.85;
+      const k = ease(L.burn.v);
+      L.obj.position.lerp(L.burnPos, k);
+      qb.setFromAxisAngle(Zaxis, THREE.MathUtils.clamp(-burn.vx * 0.01, -0.35, 0.35) * k);
+      L.obj.quaternion.slerp(qb, k);
+      L.obj.scale.setScalar(L.obj.scale.x + (sc - L.obj.scale.x) * k);
+      if (L.shadow) L.shadow.material.opacity *= 1 - k;
+      if (k > 0.98 && !S.busy && L.lid.v < 0.01 && L.lit.v === 0 && !L.lighting) { L.lighting = true; lightUp().then(() => { L.lighting = false; }); }
+    }
+    L.lidPivot.rotation.z = -rad(105) * L.lid.v;
+    if (L.flame.visible) {
+      const t = now / 1000, f = 1 + Math.sin(t * 23) * 0.05 + Math.sin(t * 37 + 1) * 0.04 + Math.sin(t * 11) * 0.03;
+      L.flame.scale.set(L.lit.v * (1 + Math.sin(t * 19) * 0.04), L.lit.v * f, 1);
+      L.flame.rotation.z = THREE.MathUtils.clamp(burn.vx * 0.012, -0.5, 0.5) + Math.sin(t * 7) * 0.04;
+      L.light.intensity = L.lit.v * (2.2 + Math.sin(t * 29) * 0.3);
+    } else L.light.intensity = 0;
+  }
+  if (secret.dirty || (secret.full.v > 0 && secret.full.v < 1) || secret.full.v === 1 && !secret.composedFull) {
+    if (secret.full.v === 1) secret.composedFull = true;
+    composeSecret();
+  }
+
+  const held = S.held ? S.held.lift.v : 0;
+  scrim.material.opacity = 0.32 * ease(held);
+
+  lastStep = performance.now();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+
+unlock().then(build).then(() => {
+  order.push(dragEnv, ...polaroids, lighter); order.forEach((o, k) => { o.layer = k; });
+  layout();
+  stage.classList.add("ready");
+  // toss the polaroids in, one after another, each landing with a little bounce
+  polaroids.forEach((p, k) => {
+    const dir = Math.atan2(p.home[1], p.home[0]) + (k % 2 ? 0.5 : -0.5);
+    p.from = [Math.cos(dir) * 4.5, Math.sin(dir) * 4.5, (k % 2 ? 1 : -1) * (120 + k * 25)];
+    p.grab.v = 1;
+    tween(p.intro, "v", 1, 1100, 700 + k * 300, (t) => 1 - Math.pow(1 - t, 3));
+    tween(p.grab, "v", 0, 420, 700 + k * 300 + 1000, easeOutBack);
+  });
+  requestAnimationFrame(frame);
+  // for testing: screen position of a thing
+  window.__env = { S, items, polaroids, lighter, dial: (i, d) => { const [w, h] = faceSize(), x0 = (w - (DIAL.bw * 4 + DIAL.gap * 3)) / 2, u = (x0 + i * (DIAL.bw + DIAL.gap) + DIAL.bw / 2) / w, vy = d > 0 ? DIAL.up : DIAL.dn;
+    const v = new THREE.Vector3(-LT.w / 2 + u * LT.w, LT_TOP - vy * LT.h * LT.body, LT.d); lighter.obj.localToWorld(v); v.project(camera); return [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight]; }, screenOf: (o) => { const v = new THREE.Vector3(); o.getWorldPosition(v); v.project(camera); return [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight]; }, env };
+});
+}
+</script>
+</body>
+</html>
