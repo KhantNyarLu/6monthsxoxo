@@ -21,6 +21,13 @@ body {
 canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
 #stage { position: fixed; inset: 0; opacity: 0; transition: opacity .4s; }
 #stage.ready { opacity: 1; }
+.nav { position: fixed; top: max(14px, env(safe-area-inset-top)); width: 54px; height: 54px; border: 0; border-radius: 50%; padding: 0;
+  background: #f6ecdf url(assets/paper.jpg) center / cover; box-shadow: 0 6px 14px rgba(60, 20, 60, .25), 0 1px 3px rgba(60, 20, 60, .2);
+  display: flex; align-items: center; justify-content: center; transition: opacity .4s, transform .2s; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+.nav:active { transform: scale(.92); }
+.nav.hidden { opacity: 0; pointer-events: none; }
+#toCabinet { right: max(14px, env(safe-area-inset-right)); }
+#toTable { left: max(14px, env(safe-area-inset-left)); }
 #lock { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; transition: opacity .5s; }
 #lock.gone { opacity: 0; pointer-events: none; }
 #pad { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 26px 24px 22px; width: min(300px, 80vw); box-sizing: border-box;
@@ -44,6 +51,8 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; outline:
 <body>
 <div id="stage"></div>
 <div id="lock"></div>
+<button class="nav hidden" id="toCabinet" aria-label="Letters drawer"><svg width="30" height="30" viewBox="0 0 30 30"><rect x="3" y="3" width="24" height="22" rx="2" fill="none" stroke="#914800" stroke-width="2"/><line x1="3" y1="14" x2="27" y2="14" stroke="#914800" stroke-width="2"/><circle cx="15" cy="8.5" r="1.8" fill="#914800"/><circle cx="15" cy="19.5" r="1.8" fill="#914800"/><line x1="7" y1="25" x2="7" y2="28" stroke="#914800" stroke-width="2"/><line x1="23" y1="25" x2="23" y2="28" stroke="#914800" stroke-width="2"/></svg></button>
+<button class="nav hidden" id="toTable" aria-label="Back"><svg width="26" height="26" viewBox="0 0 26 26"><path d="M16 5 L8 13 L16 21" fill="none" stroke="#914800" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <script src="vault.js"></script>
 <template id="padTpl">
   <div id="pad">
@@ -343,10 +352,10 @@ function contactCanvas() {
   return c;
 }
 
-function letterCanvas(paper) {
+function letterCanvas(paper, text = letterData.body) {
   const [c, g] = cnv(1536, Math.round(1536 * LH / LW));    // large, so it stays sharp when held up close
   g.drawImage(paper, 0, 0, c.width, c.height);
-  const body = (letterData.body || "").trim();
+  const body = (text || "").trim();
   if (body) {
     const pad = c.width * 0.075, top = c.height * 0.07, bottom = c.height * 0.94;
     // Figma: 64px on a 1604px page; shrink only if the letter is too long to fit on the sheet
@@ -595,6 +604,7 @@ async function build() {
 
   tableImg = await loadImg("assets/background.jpg");
   lighter = buildLighter();
+  buildCabinet(paper);
 }
 
 // =============================================================== the lighter: brass, flip-top lid, locked by 4 little digit windows
@@ -906,7 +916,7 @@ function pick(x, y) {
 // a tap opens / picks up; a drag slides the envelope or a polaroid around the table
 const el = renderer.domElement;
 const tablePlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), hitP = new THREE.Vector3();
-let down = null;
+let down = null, cabDown = null;
 function tablePoint(x, y) {
   ndc.set((x / innerWidth) * 2 - 1, -(y / innerHeight) * 2 + 1);
   ray.setFromCamera(ndc, camera);
@@ -918,6 +928,7 @@ const LAYER = 0.025;
 function raise(d) { order.splice(order.indexOf(d), 1); order.push(d); order.forEach((o, k) => { o.layer = k; }); }
 
 el.addEventListener("pointerdown", (e) => {
+  if (page === "cabinet") { cabDown = { x: e.clientX, y: e.clientY, id: e.pointerId }; return; }
   if (down) return;                          // one finger at a time
   down = { x: e.clientX, y: e.clientY, id: e.pointerId, drag: null };
   if (S.busy) return;
@@ -966,6 +977,10 @@ el.addEventListener("pointermove", (e) => {
   }
 });
 el.addEventListener("pointerup", (e) => {
+  if (page === "cabinet") {
+    if (cabDown && cabDown.id === e.pointerId && Math.hypot(e.clientX - cabDown.x, e.clientY - cabDown.y) < 14) cabTap(e.clientX, e.clientY);
+    cabDown = null; return;
+  }
   if (!down || down.id !== e.pointerId) return;
   if (down.burn) burn.on = false;
   if (down.turning) { const f = down.turn.flip; tween(f, "v", Math.abs(f.v - 1) < 0.5 ? 1 : 0, 350); }
@@ -983,6 +998,230 @@ function drop(d) {
 }
 el.addEventListener("contextmenu", (e) => e.preventDefault());
 document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+
+// =============================================================== page two: a chest of drawers full of letters
+// top drawer: her letters, bottom drawer: his. Tap a drawer to open it, tap a letter to read it.
+const cab = { scene: new THREE.Scene(), cam: new THREE.PerspectiveCamera(30, 1, 0.1, 60), drawers: [], letters: [], pick: [],
+  open: -1, view: { v: 0 }, held: null, busy: false, paper: null };
+const CW = 2.5, CH = 2.2, CD = 1.25, CT = 0.07, LEG = 0.22, LS = 0.5;       // cabinet size; letters lie in the drawers at half size
+const CAB_PAPERS = ["#f4ead8", "#f3d6dc", "#d8e2f0", "#e7e0c4", "#e3d6ee", "#f1dcc4"];
+cab.scene.add(new THREE.HemisphereLight(0xfff6ee, 0xcfb2d2, 1.9));
+const cabSun = new THREE.DirectionalLight(0xfff0e0, 1.5); cabSun.position.set(-3, 5, 7); cab.scene.add(cabSun);
+
+function woodCanvas(w, h, tone) {
+  const [c, g] = cnv(w, h);
+  g.fillStyle = tone; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 90; i++) {                           // long soft grain lines
+    const y0 = Math.random() * h, a = 0.04 + Math.random() * 0.08, dark = Math.random() < 0.7;
+    g.strokeStyle = dark ? `rgba(70,35,15,${a})` : `rgba(255,225,180,${a})`; g.lineWidth = 1 + Math.random() * 3;
+    g.beginPath();
+    for (let x = 0; x <= w; x += 16) g.lineTo(x, y0 + Math.sin(x / (60 + i)) * 6 + Math.sin(x / 23 + i) * 2);
+    g.stroke();
+  }
+  const id = g.getImageData(0, 0, w, h), d = id.data;
+  for (let i = 0; i < d.length; i += 4) { const r = (Math.random() - 0.5) * 10; d[i] += r; d[i + 1] += r; d[i + 2] += r; }
+  g.putImageData(id, 0, 0);
+  return c;
+}
+function labelCanvas(text) {
+  const [c, g] = cnv(320, 140);
+  g.drawImage(cab.paper, 0, 0, 320, 140);
+  g.fillStyle = "#914800"; g.font = `700 64px "Sound of Letter", cursive`; g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillText(text, 160, 76);
+  return c;
+}
+function cabBox(w, h, d, m, x = 0, y = 0, z = 0) { const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); b.position.set(x, y, z); return b; }
+
+function buildCabinet(paper) {
+  cab.paper = paper;
+  const wood = new THREE.MeshStandardMaterial({ map: tex(woodCanvas(1024, 512, "#a8714a")), roughness: 0.6 });
+  const front = new THREE.MeshStandardMaterial({ map: tex(woodCanvas(1024, 400, "#b57d53")), roughness: 0.55 });
+  const inside = new THREE.MeshStandardMaterial({ color: 0x8b5a3a, roughness: 0.8 });
+  const brass = new THREE.MeshStandardMaterial({ color: 0xc8a25a, roughness: 0.3, metalness: 0.6 });
+  const body = new THREE.Group();
+  const y0 = LEG + CH / 2;                                   // the cabinet stands on its legs at y = 0
+  body.add(cabBox(CW + 0.12, CT * 1.4, CD + 0.08, wood, 0, LEG + CH + CT * 0.7, 0));      // top, a little overhang
+  body.add(cabBox(CW, CT, CD, wood, 0, LEG + CT / 2, 0));
+  body.add(cabBox(CT, CH, CD, wood, -CW / 2 + CT / 2, y0, 0));
+  body.add(cabBox(CT, CH, CD, wood, CW / 2 - CT / 2, y0, 0));
+  body.add(cabBox(CW, CH, CT, inside, 0, y0, -CD / 2 + CT / 2));
+  body.add(cabBox(CW - CT * 2, CT, CD - CT, wood, 0, LEG + CH / 2, CT / 2));            // shelf between the drawers
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.045, LEG, 14), wood);
+    leg.position.set(sx * (CW / 2 - 0.12), LEG / 2, sz * (CD / 2 - 0.12)); body.add(leg);
+  }
+  const sh = plane(CW * 1.5, CD * 1.6, new THREE.MeshBasicMaterial({ map: contactTex, transparent: true, depthWrite: false, opacity: 0.5 }));
+  sh.rotation.x = -Math.PI / 2; sh.position.y = 0.002; body.add(sh);                      // soft shadow on the floor
+  cab.scene.add(body);
+
+  const dh = (CH - CT * 3) / 2, dw = CW - CT * 2 - 0.03, dd = CD - CT - 0.05;
+  const data = window.DRAWERS || [];
+  [0, 1].forEach((k) => {
+    const g = new THREE.Group();
+    const yc = LEG + CT + dh / 2 + (k === 0 ? dh + CT : 0);
+    g.position.set(0, yc, CT / 2 + 0.01);
+    const trayH = dh * 0.62, base = -dh / 2 + 0.03;
+    g.add(cabBox(dw, dh - 0.02, 0.07, front, 0, 0, dd / 2 - 0.035));
+    g.add(cabBox(dw - 0.06, 0.025, dd - 0.08, inside, 0, base, -0.03));
+    g.add(cabBox(0.03, trayH, dd - 0.08, wood, -dw / 2 + 0.03, base + trayH / 2, -0.03));
+    g.add(cabBox(0.03, trayH, dd - 0.08, wood, dw / 2 - 0.03, base + trayH / 2, -0.03));
+    g.add(cabBox(dw - 0.06, trayH, 0.03, wood, 0, base + trayH / 2, -dd / 2 + 0.02));
+    // brass pull and a little label holder
+    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.42, 12), brass); bar.rotation.z = Math.PI / 2; bar.position.set(0, -0.07, dd / 2 + 0.07); g.add(bar);
+    for (const sx of [-0.19, 0.19]) { const post = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.07, 10), brass); post.rotation.x = Math.PI / 2; post.position.set(sx, -0.07, dd / 2 + 0.035); g.add(post); }
+    g.add(cabBox(0.4, 0.2, 0.012, brass, 0, 0.17, dd / 2 + 0.006));
+    const lab = plane(0.34, 0.15, mat(tex(labelCanvas((data[k] && data[k].label) || (k ? "his" : "hers"))), { roughness: 0.9 }));
+    lab.position.set(0, 0.17, dd / 2 + 0.014); g.add(lab);
+    cab.scene.add(g);
+    const dr = { kind: "drawer", k, obj: g, out: { v: 0 }, base, dd, dw, z0: g.position.z };
+    g.traverse((o) => { if (o.isMesh) o.userData.cab = dr; });
+    cab.pick.push(g);
+    cab.drawers.push(dr);
+    // the letters lying in it, a little scattered
+    const list = (data[k] && data[k].letters) || [];
+    const cols = 3, rows = Math.max(1, Math.ceil(list.length / cols));
+    list.forEach((L, i) => {
+      const lg = new THREE.Group();
+      const color = L.paper || CAB_PAPERS[(i + k * 2) % CAB_PAPERS.length];
+      const blank = tintedPaper(paper, color, 512, 660);
+      const fold = foldedLetter(lg, blank);
+      const c = i % cols, r = Math.floor(i / cols);
+      const x = (c - (cols - 1) / 2) * (dw - 0.3) / cols + (Math.random() - 0.5) * 0.06;
+      const z = (rows === 1 ? 0 : (r / (rows - 1) - 0.5) * (dd - 0.55)) - 0.02;
+      const home = { x, y: base + 0.016 + i * 0.004, z, rz: (Math.random() - 0.5) * 0.4 };
+      g.add(lg);
+      const it = { kind: "letter", obj: lg, dr, fold, home, body: L.body || "", color, lift: { v: 0 }, blank };
+      lg.traverse((o) => { if (o.isMesh) o.userData.cab = it; });
+      cab.letters.push(it);
+    });
+  });
+}
+
+// camera: the whole cabinet from the front, or looking down into the open drawer
+const camFront = new THREE.Vector3(), lookFront = new THREE.Vector3(), camDrawer = new THREE.Vector3(), lookDrawer = new THREE.Vector3();
+const CT15 = Math.tan(rad(15));
+function cabLayout() {
+  const a = innerWidth / innerHeight;
+  const tall = LEG + CH + 0.2, d = Math.max(tall / 0.72 / (2 * CT15), (CW + 0.3) / 0.86 / (2 * CT15 * a));
+  lookFront.set(0, tall / 2, 0); camFront.set(0, tall / 2 + 0.5, d);
+  cab.cam.aspect = a; cab.cam.updateProjectionMatrix();
+}
+function drawerView(dr) {
+  const a = innerWidth / innerHeight;
+  const dist = Math.max((dr.dw + 0.25) / 0.92 / (2 * CT15 * a), (dr.dd + 0.35) / 0.78 / (2 * CT15));
+  lookDrawer.set(0, dr.obj.position.y + dr.base, dr.z0 + dr.dd * 0.92);
+  const ang = rad(80);                                        // nearly straight down into the drawer
+  camDrawer.set(0, lookDrawer.y + Math.sin(ang) * dist, lookDrawer.z + Math.cos(ang) * dist);
+}
+const tmpLook = new THREE.Vector3();
+function cabCamera() {
+  const t = ease(cab.view.v);
+  cab.cam.position.lerpVectors(camFront, camDrawer, t);
+  tmpLook.lerpVectors(lookFront, lookDrawer, t);
+  cab.cam.lookAt(tmpLook);
+}
+
+async function openDrawer(dr) {
+  cab.busy = true;
+  if (cab.open >= 0 && cab.open !== dr.k) await closeDrawer();
+  cab.busy = true;
+  cab.open = dr.k; drawerView(dr);
+  await Promise.all([tween(dr.out, "v", 1, 800), tween(cab.view, "v", 1, 1000, 150)]);
+  cab.busy = false;
+}
+async function closeDrawer() {
+  const dr = cab.drawers[cab.open];
+  cab.busy = true;
+  await Promise.all([tween(cab.view, "v", 0, 800), tween(dr.out, "v", 0, 700, 200)]);
+  cab.open = -1; cab.busy = false;
+}
+// a texture can't change size once on the GPU, so the written page gets textures of its own
+function halves(img) {
+  const lt = tex(img);
+  const topT = lt.clone(); topT.repeat.set(1, 0.5); topT.offset.set(0, 0.5); topT.needsUpdate = true;
+  const botT = lt.clone(); botT.repeat.set(1, 0.5); botT.needsUpdate = true;
+  return [topT, botT];
+}
+function setLetterImage(it, img) {
+  const [topT, botT] = img ? halves(img) : it.fold.texs;            // no image: back to the blank folded paper
+  if (it.reading) it.reading.forEach((t) => t.dispose());
+  it.reading = img ? [topT, botT] : null;
+  it.fold.top.material.map = topT; it.fold.bottom.material.map = botT;
+  it.fold.top.material.needsUpdate = it.fold.bottom.material.needsUpdate = true;
+}
+async function readLetter(it) {
+  cab.busy = true; cab.held = it;
+  setLetterImage(it, letterCanvas(tintedPaper(cab.paper, it.color, 1024, 1300), it.body));   // written only while it is being read
+  await tween(it.lift, "v", 1, 800);
+  await tween(it.fold, "v", 0, 900);
+  cab.busy = false;
+}
+async function putLetterBack() {
+  const it = cab.held;
+  cab.busy = true;
+  await tween(it.fold, "v", FOLDED, 700);
+  await tween(it.lift, "v", 0, 750);
+  setLetterImage(it, null);                                  // keeps memory low on the iPad
+  cab.held = null; cab.busy = false;
+}
+function cabTap(x, y) {
+  if (cab.busy) return;
+  if (cab.held) { putLetterBack(); return; }
+  ndc.set((x / innerWidth) * 2 - 1, -(y / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, cab.cam);
+  const hit = ray.intersectObjects(cab.pick, true).find((h) => h.object.material.map !== contactTex);
+  const ref = hit && hit.object.userData.cab;
+  if (!ref) { if (cab.open >= 0) closeDrawer(); return; }
+  if (ref.kind === "letter" && cab.open === ref.dr.k) { readLetter(ref); return; }
+  const dr = ref.kind === "letter" ? ref.dr : ref;
+  if (cab.open === dr.k) closeDrawer(); else openDrawer(dr);
+}
+const qCab = new THREE.Quaternion(), qFlat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2), qInv = new THREE.Quaternion(), qSpin = new THREE.Quaternion();
+const vHome = new THREE.Vector3(), vHeld = new THREE.Vector3(), qHome = new THREE.Quaternion();
+function cabFrame() {
+  cabCamera();
+  for (const dr of cab.drawers) dr.obj.position.z = dr.z0 + dr.out.v * dr.dd * 0.92;
+  for (const it of cab.letters) {
+    const o = it.obj;
+    it.fold.hinge.rotation.x = it.fold.v;
+    it.fold.root.position.y = -HALF / 2 * (it.fold.v / FOLDED);
+    vHome.set(it.home.x, it.home.y, it.home.z);                       // lying in the drawer
+    qHome.copy(qFlat).multiply(qSpin.setFromAxisAngle(Zaxis, it.home.rz));
+    const t = ease(it.lift.v);
+    if (t <= 0) { o.position.copy(vHome); o.quaternion.copy(qHome); o.scale.setScalar(LS); o.renderOrder = 0; continue; }
+    // held up in front of you, facing you, filling the screen
+    const d = 1.4, visH = 2 * d * CT15, visW = visH * cab.cam.aspect;      // close to you, in front of the drawer
+    const sc = Math.min(0.84 * visH / LH, 0.9 * visW / LW);
+    cab.cam.getWorldDirection(vHeld);
+    vHeld.multiplyScalar(d).add(cab.cam.position);
+    it.dr.obj.updateMatrixWorld(); it.dr.obj.worldToLocal(vHeld);
+    qInv.copy(it.dr.obj.quaternion).invert();
+    qCab.copy(cab.cam.quaternion).premultiply(qInv);
+    o.position.lerpVectors(vHome, vHeld, t);
+    o.position.y += Math.sin(t * Math.PI) * 0.3;
+    o.quaternion.slerpQuaternions(qHome, qCab, t);
+    o.scale.setScalar(LS + (sc - LS) * t);
+    o.renderOrder = 10;
+  }
+}
+
+// switching pages
+let page = "table";
+async function goTo(next) {
+  if (next === page) return;
+  stage.classList.remove("ready");
+  document.getElementById("toCabinet").classList.add("hidden");
+  document.getElementById("toTable").classList.add("hidden");
+  await sleep(400);
+  page = next;
+  if (page === "cabinet") cabLayout();
+  stage.classList.add("ready");
+  document.getElementById(page === "cabinet" ? "toTable" : "toCabinet").classList.remove("hidden");
+}
+document.getElementById("toCabinet").addEventListener("click", () => { if (!S.busy && !S.held) goTo("cabinet"); });
+document.getElementById("toTable").addEventListener("click", () => { if (!cab.busy && !cab.held) goTo("table"); });
+addEventListener("resize", () => { cabLayout(); if (cab.open >= 0) drawerView(cab.drawers[cab.open]); });
 
 // =============================================================== per-frame pose of everything
 const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), qEnvInv = new THREE.Quaternion();
@@ -1136,7 +1375,8 @@ function frame() {
   scrim.material.opacity = 0.32 * ease(held);
 
   lastStep = performance.now();
-  renderer.render(scene, camera);
+  if (page === "cabinet") { cabFrame(); renderer.render(cab.scene, cab.cam); }
+  else renderer.render(scene, camera);
   requestAnimationFrame(frame);
 }
 
@@ -1144,6 +1384,8 @@ unlock().then(build).then(() => {
   order.push(dragEnv, ...polaroids, lighter); order.forEach((o, k) => { o.layer = k; });
   layout();
   stage.classList.add("ready");
+  cabLayout();
+  document.getElementById("toCabinet").classList.remove("hidden");
   // toss the polaroids in, one after another, each landing with a little bounce
   polaroids.forEach((p, k) => {
     const dir = Math.atan2(p.home[1], p.home[0]) + (k % 2 ? 0.5 : -0.5);
@@ -1154,7 +1396,7 @@ unlock().then(build).then(() => {
   });
   requestAnimationFrame(frame);
   // for testing: screen position of a thing
-  window.__env = { S, items, polaroids, lighter, dial: (i, d) => { const [w, h] = faceSize(), x0 = (w - (DIAL.bw * 4 + DIAL.gap * 3)) / 2, u = (x0 + i * (DIAL.bw + DIAL.gap) + DIAL.bw / 2) / w, vy = d > 0 ? DIAL.up : DIAL.dn;
+  window.__env = { S, items, polaroids, lighter, cab, cabScreen: (o) => { const v = new THREE.Vector3(); o.getWorldPosition(v); v.project(cab.cam); return [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight]; }, dial: (i, d) => { const [w, h] = faceSize(), x0 = (w - (DIAL.bw * 4 + DIAL.gap * 3)) / 2, u = (x0 + i * (DIAL.bw + DIAL.gap) + DIAL.bw / 2) / w, vy = d > 0 ? DIAL.up : DIAL.dn;
     const v = new THREE.Vector3(-LT.w / 2 + u * LT.w, LT_TOP - vy * LT.h * LT.body, LT.d); lighter.obj.localToWorld(v); v.project(camera); return [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight]; }, screenOf: (o) => { const v = new THREE.Vector3(); o.getWorldPosition(v); v.project(camera); return [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight]; }, env };
 });
 }
